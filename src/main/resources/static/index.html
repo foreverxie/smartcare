@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <title>智能护理机远程管理与数据分析平台</title>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/echarts/dist/echarts.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/stompjs@2.3.3/lib/stomp.min.js"></script>
+    <style>
+        body {font-family: Arial, sans-serif; margin: 0; background: #f5f7fb}
+        .container {max-width: 1180px; margin: 0 auto; padding: 16px}
+        .card {background: #fff; border-radius: 10px; padding: 16px; margin-bottom: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, .06)}
+        .row {display: flex; gap: 8px; align-items: center; flex-wrap: wrap}
+        input, select, button {padding: 8px; border-radius: 8px; border: 1px solid #ddd}
+        button {background: #2253ff; color: #fff; border: none; cursor: pointer}
+        table {width: 100%; border-collapse: collapse}
+        th, td {border-bottom: 1px solid #eee; text-align: left; padding: 6px}
+    </style>
+</head>
+<body>
+<div id="app" class="container">
+    <div class="card">
+        <h2>智能护理机远程管理与数据分析平台</h2>
+        <div class="row" v-if="!token">
+            <input v-model="auth.phone" placeholder="手机号(示例:18811112222)">
+            <input v-model="auth.password" placeholder="密码">
+            <input v-model="auth.username" placeholder="注册用户名(注册时使用)">
+            <button @click="login">登录</button>
+            <button @click="register">注册</button>
+        </div>
+        <div v-else class="row">
+            <b>当前用户：{{username}} ({{role}})</b>
+            <button @click="logout">退出</button>
+        </div>
+        <p>{{msg}}</p>
+    </div>
+
+    <div v-if="token" class="card">
+        <h3>设备管理与远程调度</h3>
+        <div class="row">
+            <input v-model="deviceForm.did" placeholder="设备ID">
+            <input v-model="deviceForm.deviceName" placeholder="设备别名">
+            <button @click="bindDevice">绑定设备</button>
+        </div>
+        <table>
+            <tr><th>设备ID</th><th>别名</th><th>状态</th><th>剩余时间(s)</th><th>操作</th></tr>
+            <tr v-for="d in devices" :key="d.did">
+                <td>{{d.did}}</td><td>{{d.deviceName}}</td><td>{{d.status}}</td><td>{{d.remainingSeconds}}</td>
+                <td>
+                    <select v-model="careMode"><option>STERILIZE</option><option>DEODORIZE</option><option>DRY</option><option>IRONING</option></select>
+                    <button @click="startCare(d.did)">启动护理</button>
+                    <button @click="unbind(d.did)">解绑</button>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <div v-if="token" class="card">
+        <h3>可视化看板</h3>
+        <div id="modeChart" style="height:280px"></div>
+        <div id="energyChart" style="height:280px"></div>
+    </div>
+
+    <div v-if="token" class="card">
+        <h3>护理记录与耗材预警</h3>
+        <table>
+            <tr><th>模式</th><th>开始时间</th><th>结束时间</th><th>状态</th></tr>
+            <tr v-for="r in records" :key="r.rid"><td>{{r.mode}}</td><td>{{r.startTime}}</td><td>{{r.endTime}}</td><td>{{r.status}}</td></tr>
+        </table>
+        <ul>
+            <li v-for="(v,k) in consumables" :key="k">{{k}} - 滤芯:{{v.filterLife}}%, 香氛:{{v.fragranceLevel}}%</li>
+        </ul>
+    </div>
+
+    <div v-if="token&&role==='ADMIN'" class="card">
+        <h3>管理员看板</h3>
+        <pre>{{adminStats}}</pre>
+    </div>
+</div>
+
+<script>
+const {createApp, nextTick} = Vue;
+createApp({
+    data: () => ({
+        api: axios.create({baseURL: '/api'}), token: '', uid: null, role: '', username: '',
+        auth: {phone: '18811112222', password: '123456', username: '新用户'}, msg: '',
+        devices: [], records: [], consumables: {}, adminStats: {}, careMode: 'STERILIZE',
+        deviceForm: {did: '', deviceName: ''}, stomp: null
+    }),
+    methods: {
+        async register() {
+            const {data} = await this.api.post('/auth/register', this.auth); this.acceptAuth(data);
+        },
+        async login() {
+            const {data} = await this.api.post('/auth/login', this.auth); this.acceptAuth(data);
+        },
+        acceptAuth(data) {this.token = data.token; this.uid = data.uid; this.role = data.role; this.username = data.username; this.msg = '登录成功'; this.loadAll(); this.connectWs();},
+        logout() {location.reload();},
+        async loadAll() {
+            const uid = this.uid;
+            this.devices = (await this.api.get('/user/devices', {params: {uid}})).data;
+            this.records = (await this.api.get('/user/records', {params: {uid}})).data;
+            this.consumables = (await this.api.get('/user/consumables', {params: {uid}})).data;
+            const dash = (await this.api.get('/user/dashboard', {params: {uid}})).data;
+            if (this.role === 'ADMIN') this.adminStats = (await this.api.get('/admin/overview')).data;
+            await nextTick(); this.renderCharts(dash);
+        },
+        async bindDevice() {await this.api.post('/user/devices', this.deviceForm, {params: {uid: this.uid}}); await this.loadAll();},
+        async unbind(did) {await this.api.delete('/user/devices/' + did, {params: {uid: this.uid}}); await this.loadAll();},
+        async startCare(did) {await this.api.post('/user/care/start', {did, mode: this.careMode, durationSeconds: 120}, {params: {uid: this.uid}}); await this.loadAll();},
+        connectWs() {
+            const socket = new SockJS('/ws');
+            this.stomp = Stomp.over(socket);
+            this.stomp.connect({}, () => this.stomp.subscribe('/topic/device-status', () => this.loadAll()));
+        },
+        renderCharts(dash) {
+            const pie = echarts.init(document.getElementById('modeChart'));
+            const ratio = dash.modeRatio;
+            pie.setOption({title: {text: '模式占比'}, series: [{type: 'pie', data: Object.keys(ratio).map(k => ({name: k, value: ratio[k]}))}]});
+            const line = echarts.init(document.getElementById('energyChart'));
+            line.setOption({title: {text: '能耗趋势'}, xAxis: {type: 'category', data: dash.energyTrend.map(i => i.date)}, yAxis: {type: 'value'}, series: [{type: 'line', data: dash.energyTrend.map(i => i.energy)}]});
+        }
+    }
+});
+</script>
+</body>
+</html>
